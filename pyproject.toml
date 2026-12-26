@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "exe-l10n"
+version = "0.1.0"
+description = "Generic desktop-app localisation pipeline for Windows PE executables: scan, extract UI strings, write translations back in place."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "manwcismo" }]
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+exe-l10n = "exe_l10n.cli:main"
+
+[tool.setuptools]
+packages = ["exe_l10n"]

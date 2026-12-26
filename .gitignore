@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+*.bak
+*.localized.exe
+*.l10n.json

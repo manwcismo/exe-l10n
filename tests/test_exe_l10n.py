@@ -1,4 +1,5 @@
 import hashlib
+import struct
 import json
 import sys
 import tempfile
@@ -8,8 +9,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from exe_l10n import (L10nError, apply_to_file, extract_table, parse_pe,
-                      plan_apply, rollback, scan_pe)
+from exe_l10n import (L10nError, PEError, apply_to_file, extract_table,
+                      load_table, parse_pe, plan_apply, rollback, scan_pe)
+from exe_l10n.scan import find_strings
 from exe_l10n.cli import main as cli_main
 from pe_fixture import (DOWNLOAD_TEXT, WELCOME_TEXT, build_synthetic_pe)
 
@@ -220,6 +222,76 @@ class FileWorkflowTests(unittest.TestCase):
         self.assertIn("打开".encode(), self.exe.read_bytes())
         self.assertEqual(cli_main(["rollback", str(self.exe)]), 0)
         self.assertEqual(self.exe.read_bytes(), self.data)
+
+
+class RobustnessTests(unittest.TestCase):
+    def setUp(self):
+        self.data = build_synthetic_pe()
+
+    def test_truncated_optional_header_is_pe_error(self):
+        data = bytearray(0x40 + 24 + 2)
+        data[:2] = b"MZ"
+        struct.pack_into("<I", data, 0x3C, 0x40)
+        data[0x40:0x44] = b"PE\0\0"
+        struct.pack_into("<H", data, 0x44 + 16, 2)     # opt_size
+        struct.pack_into("<H", data, 0x44 + 20, 0x20B)  # PE32+ magic
+        with self.assertRaises(PEError):
+            parse_pe(bytes(data))
+
+    def test_min_length_below_four_is_honoured(self):
+        found = find_strings(b"\x00Hi\x00Hello\x00", min_length=2)
+        self.assertEqual([f.text for f in found], ["Hi", "Hello"])
+        with self.assertRaises(ValueError):
+            find_strings(b"Hello", min_length=0)
+
+    def test_malformed_tables_raise_l10n_error(self):
+        bad_tables = [
+            {"entries": "nope"},
+            {"entries": [42]},
+            {"entries": [{"source": "Open File", "translation": 3}]},
+            {"entries": [{"source": "Open File", "translation": "x",
+                          "encoding": "bogus-codec", "occurrences": []}]},
+            {"entries": [{"source": "Open File", "translation": "x",
+                          "occurrences": [{"kind": "plain",
+                                           "offset": "x", "length": 9}]}]},
+            {"entries": [{"source": "Open File", "translation": "x",
+                          "occurrences": [{"kind": "plain",
+                                           "offset": -1, "length": 9}]}]},
+        ]
+        for table in bad_tables:
+            with self.assertRaises(L10nError, msg=repr(table)):
+                plan_apply(self.data, table)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "table.json"
+            path.write_text('{"Open File": 3}', encoding="utf-8")
+            with self.assertRaises(L10nError):
+                load_table(path)
+
+    def test_output_over_input_or_backup_refused(self):
+        table = {"entries": [{"source": "Settings", "translation": "设置",
+                              "encoding": "utf-8", "occurrences": []}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "app.exe"
+            exe.write_bytes(self.data)
+            with self.assertRaises(L10nError):
+                apply_to_file(exe, table, exe)  # would bypass backup
+            self.assertEqual(exe.read_bytes(), self.data)
+            with self.assertRaises(L10nError):
+                apply_to_file(exe, table, Path(str(exe) + ".bak"))
+            with self.assertRaises(L10nError):
+                apply_to_file(exe, table, Path(tmp) / "out.exe",
+                              in_place=True)
+            self.assertFalse(Path(str(exe) + ".bak").exists())
+
+    def test_overlapping_compressed_entries_rejected(self):
+        table = filled_table(self.data)
+        welcome = next(e for e in table["entries"]
+                       if e["source"] == WELCOME_TEXT)
+        duplicate = json.loads(json.dumps(welcome))
+        duplicate["translation"] = "欢迎"
+        table["entries"].append(duplicate)
+        with self.assertRaises(L10nError):
+            plan_apply(self.data, table)
 
 
 if __name__ == "__main__":

@@ -31,8 +31,12 @@ except Exception:  # pragma: no cover - depends on environment
 
 BROTLI_AVAILABLE = _brotli is not None
 
-_ASCII_RUN = re.compile(rb"[\x20-\x7e]{4,}")
-_UTF16_RUN = re.compile(rb"(?:[\x20-\x7e]\x00){4,}")
+def _ascii_run(min_length: int) -> re.Pattern[bytes]:
+    return re.compile(rb"[\x20-\x7e]{%d,}" % min_length)
+
+
+def _utf16_run(min_length: int) -> re.Pattern[bytes]:
+    return re.compile(rb"(?:[\x20-\x7e]\x00){%d,}" % min_length)
 _ZLIB_MAGICS = (b"\x78\x01", b"\x78\x5e", b"\x78\x9c", b"\x78\xda")
 _GZIP_MAGIC = b"\x1f\x8b"
 
@@ -81,16 +85,19 @@ class CompressedBlob:
 
 def find_strings(data: bytes, min_length: int = 4) -> list[FoundString]:
     """Return printable ASCII and UTF-16LE runs in *data*."""
+    if not isinstance(min_length, int) or isinstance(min_length, bool) \
+            or min_length < 1:
+        raise ValueError("min_length must be a positive integer")
     out: list[FoundString] = []
     ascii_spans: list[tuple[int, int]] = []
-    for match in _ASCII_RUN.finditer(data):
+    for match in _ascii_run(min_length).finditer(data):
         raw = match.group()
         if len(raw) < min_length:
             continue
         ascii_spans.append((match.start(), match.end()))
         out.append(FoundString(raw.decode("ascii"), match.start(),
                                len(raw), "utf-8"))
-    for match in _UTF16_RUN.finditer(data):
+    for match in _utf16_run(min_length).finditer(data):
         start, end = match.start(), match.end()
         # The tail of a preceding ASCII string ("...id\0") can glue
         # itself onto a UTF-16LE run ("d\0S\0a\0...").  Trim leading

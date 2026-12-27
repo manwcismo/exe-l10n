@@ -13,6 +13,13 @@ from .pe import PEError, parse_pe
 from .scan import scan_pe
 
 
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return number
+
+
 def _print_json(obj: dict) -> None:
     print(json.dumps(obj, ensure_ascii=False, indent=2))
 
@@ -29,7 +36,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan = sub.add_parser("scan", help="report PE structure, strings "
                                          "and embedded compressed blobs")
     p_scan.add_argument("exe")
-    p_scan.add_argument("--min-length", type=int, default=4)
+    p_scan.add_argument("--min-length", type=_positive_int, default=4,
+                        help="minimum string length (default: 4)")
     p_scan.add_argument("--strings", action="store_true",
                         help="also list every printable string")
 
@@ -38,7 +46,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_extract.add_argument("exe")
     p_extract.add_argument("-o", "--output",
                            help="table path (default: <exe>.l10n.json)")
-    p_extract.add_argument("--min-length", type=int, default=4)
+    p_extract.add_argument("--min-length", type=_positive_int,
+                           default=4,
+                           help="minimum string length (default: 4)")
     p_extract.add_argument("--all", action="store_true",
                            help="keep every string, not just likely UI text")
     p_extract.add_argument("--dry-run", action="store_true",
@@ -99,6 +109,10 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 output = Path(args.output) if args.output else Path(
                     args.exe + ".l10n.json")
+                if output.resolve() == Path(args.exe).resolve():
+                    raise L10nError(
+                        "output path is the input exe; refusing to "
+                        "overwrite it with the translation table")
                 output.write_text(json.dumps(table, ensure_ascii=False,
                                              indent=2) + "\n",
                                   encoding="utf-8")

@@ -49,9 +49,20 @@ reporting. Pure Python standard library, zero dependencies.
 - **dry-run**：`extract` / `apply` / `rollback` 均支持 `--dry-run`，
   只报告计划、不写任何文件。
 
-## 用法 / Usage
+## 安装 / Install
 
-需要 Python 3.10+，无需安装任何依赖：
+需要 Python 3.10+，无第三方依赖。克隆后直接在仓库目录里跑，
+或装成命令 `exe-l10n`：
+
+```bash
+git clone https://github.com/manwcismo/exe-l10n.git
+cd exe-l10n
+python3 -m exe_l10n --help        # 免安装
+pip install .                     # 可选：装成 exe-l10n 命令
+exe-l10n --help
+```
+
+## 用法 / Usage
 
 ```bash
 cd exe-l10n
@@ -98,7 +109,15 @@ python3 -m exe_l10n rollback app.exe
 
 也接受简写映射 `{"Open File": "打开"}`（见
 `examples/translations.example.json`），此时出现位置靠在二进制里
-搜索原文定位。
+搜索原文定位。译表格式不对（`entries` 不是列表、译文不是字符串、
+编码名不存在、偏移不是非负整数等）会直接报错，不会静默跳过或
+写坏文件。
+
+安全护栏：`apply -o` 若指向输入 exe 本身或它的 `.bak` 备份会被
+拒绝（想原地改请用 `--in-place`，它会先备份）；`-o` 与
+`--in-place` 不能同时用；`extract -o` 也不能指向输入 exe。
+`scan` / `extract` 的 `--min-length` 默认为 4，可调小到 1
+（字符串越短噪音越多）。
 
 ### 长度约束与超长策略 / Length constraint
 
@@ -125,7 +144,7 @@ python3 -m exe_l10n rollback app.exe
 超长三种策略、过期译表、备份与回滚、CLI 全流程。
 
 ```bash
-python3 -m unittest discover -s tests   # 15 tests
+python3 -m unittest discover -s tests   # 20 tests
 ```
 
 ## 已知限制 / Limitations

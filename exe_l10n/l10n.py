@@ -12,6 +12,7 @@ nothing is written), ``skip`` (leave that entry untranslated) or
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
 import os
@@ -85,24 +86,87 @@ def extract_table(pe: PEFile, source_name: str = "",
     }
 
 
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_table(table: object) -> dict:
+    """Reject malformed tables with L10nError instead of crashing later.
+
+    Only the fields apply actually relies on are checked; extra fields
+    (section, key, ...) pass through untouched.
+    """
+    if not isinstance(table, dict) or not isinstance(
+            table.get("entries"), list):
+        raise L10nError(
+            "translation table must be a JSON object with an "
+            "'entries' list")
+    for i, entry in enumerate(table["entries"]):
+        where = f"entries[{i}]"
+        if not isinstance(entry, dict):
+            raise L10nError(f"{where} must be an object")
+        for field in ("source", "translation"):
+            if field in entry and not isinstance(entry[field], str):
+                raise L10nError(f"{where}.{field} must be a string")
+        encoding = entry.get("encoding", "utf-8")
+        if not isinstance(encoding, str):
+            raise L10nError(f"{where}.encoding must be a string")
+        try:
+            codecs.lookup(encoding)
+        except LookupError:
+            raise L10nError(
+                f"{where}.encoding is not a known encoding: "
+                f"{encoding!r}") from None
+        occurrences = entry.get("occurrences") or []
+        if not isinstance(occurrences, list):
+            raise L10nError(f"{where}.occurrences must be a list")
+        for j, occ in enumerate(occurrences):
+            owhere = f"{where}.occurrences[{j}]"
+            if not isinstance(occ, dict):
+                raise L10nError(f"{owhere} must be an object")
+            if occ.get("kind", "plain") not in ("plain", "compressed"):
+                raise L10nError(
+                    f"{owhere}.kind must be 'plain' or 'compressed'")
+            for field in ("offset", "length"):
+                if not _is_int(occ.get(field)):
+                    raise L10nError(f"{owhere}.{field} must be an integer")
+            if occ["offset"] < 0 or occ["length"] <= 0:
+                raise L10nError(
+                    f"{owhere} offset/length out of range")
+            if occ.get("kind") == "compressed" and (
+                    not _is_int(occ.get("inner_offset"))
+                    or occ["inner_offset"] < 0):
+                raise L10nError(
+                    f"{owhere}.inner_offset must be a non-negative "
+                    "integer")
+    return table
+
+
 def load_table(path: str | Path) -> dict:
     """Load a translation table.
 
     Accepts the full format produced by :func:`extract_table` and the
     shorthand ``{"original": "translation", ...}`` mapping.  In the
     shorthand form occurrences are located by searching the binary.
+    Malformed tables raise :class:`L10nError` (nothing is silently
+    dropped).
     """
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     if isinstance(raw, dict) and "entries" in raw:
-        return raw
+        return _validate_table(raw)
     if isinstance(raw, dict):
+        bad = [k for k, v in raw.items() if not isinstance(v, str)]
+        if bad:
+            raise L10nError(
+                "shorthand table values must be strings; "
+                f"offending keys: {bad!r}")
         return {
             "version": TABLE_VERSION, "source_file": "",
             "source_sha256": "",
             "entries": [
                 {"source": k, "translation": v, "encoding": "utf-8",
                  "occurrences": []}
-                for k, v in raw.items() if isinstance(v, str)
+                for k, v in raw.items()
             ],
         }
     raise L10nError("translation table must be a JSON object")
@@ -111,7 +175,11 @@ def load_table(path: str | Path) -> dict:
 # ------------------------------------------------------------------ apply
 
 def _encode(text: str, encoding: str) -> bytes:
-    return text.encode(encoding)
+    try:
+        return text.encode(encoding)
+    except (LookupError, UnicodeEncodeError) as exc:
+        raise L10nError(
+            f"cannot encode {text!r} as {encoding!r}: {exc}") from exc
 
 
 def _fit(encoded: bytes, capacity: int, encoding: str,
@@ -159,6 +227,7 @@ def plan_apply(data: bytes, table: dict, policy: str = "error",
         raise L10nError(f"unknown overflow policy {policy!r}")
     if pad not in PAD_MODES:
         raise L10nError(f"unknown pad mode {pad!r}")
+    _validate_table(table)
 
     pe = parse_pe(data)
     report_scan = scan_pe(pe)
@@ -216,6 +285,7 @@ def plan_apply(data: bytes, table: dict, policy: str = "error",
                 "decompressible in this file; re-run extract")
         inner = bytearray(blob.decompressed)
         blob_actions = []
+        inner_spans: list[tuple[int, int]] = []
         for entry, occ in edits:
             encoding = entry.get("encoding", "utf-8")
             inner_off, length = occ["inner_offset"], occ["length"]
@@ -224,6 +294,11 @@ def plan_apply(data: bytes, table: dict, policy: str = "error",
                 raise L10nError(
                     f"stale table: inner bytes of blob at "
                     f"{blob_offset:#x} do not match {entry['source']!r}")
+            if any(inner_off < e and s < inner_off + length
+                   for s, e in inner_spans):
+                raise L10nError(
+                    f"overlapping entries inside blob at "
+                    f"{blob_offset:#x}")
             # Length-prefixed text (JS literals etc.): pad with spaces
             # unless the caller explicitly asked for NUL padding.
             fitted = _fit(_encode(entry["translation"], encoding), length,
@@ -233,6 +308,7 @@ def plan_apply(data: bytes, table: dict, policy: str = "error",
                                 "offset": blob_offset,
                                 "reason": "translation too long"})
                 continue
+            inner_spans.append((inner_off, inner_off + length))
             inner[inner_off:inner_off + length] = fitted
             blob_actions.append({"source": entry["source"],
                                  "translation": entry["translation"],
@@ -288,6 +364,11 @@ def apply_to_file(exe: str | Path, table: dict, output: str | Path | None,
     (an existing backup is never overwritten unless *force_backup*).
     ``dry_run=True`` only plans and reports.
     """
+    if output is not None and in_place:
+        raise L10nError(
+            "--output and --in-place are mutually exclusive: "
+            "--in-place overwrites the input (with a .bak backup), "
+            "--output writes a separate file")
     exe = Path(exe)
     data = exe.read_bytes()
     patched, report = plan_apply(data, table, policy, pad)
@@ -297,6 +378,18 @@ def apply_to_file(exe: str | Path, table: dict, output: str | Path | None,
         destination = exe
     else:
         destination = exe.with_name(exe.stem + ".localized" + exe.suffix)
+    if not dry_run and not in_place:
+        # Writing over the input (or its backup) via --output would
+        # bypass the backup that --in-place guarantees.
+        resolved = destination.resolve()
+        if resolved == exe.resolve():
+            raise L10nError(
+                "output path is the input file; use --in-place so a "
+                ".bak backup is created first")
+        if resolved == backup_path_for(exe).resolve():
+            raise L10nError(
+                "output path is the backup file "
+                f"({backup_path_for(exe)}); refusing to overwrite it")
     report.update({"input": str(exe), "output": str(destination),
                    "dry_run": dry_run, "backup": None})
     if dry_run:
@@ -322,6 +415,8 @@ def rollback(exe: str | Path, backup: str | Path | None = None,
     backup = Path(backup) if backup else backup_path_for(exe)
     if not backup.exists():
         raise L10nError(f"backup not found: {backup}")
+    if backup.resolve() == exe.resolve():
+        raise L10nError("backup path is the exe itself; nothing to restore")
     report = {
         "input": str(exe), "backup": str(backup), "dry_run": dry_run,
         "backup_sha256": hashlib.sha256(backup.read_bytes()).hexdigest(),

@@ -167,6 +167,12 @@ def parse_pe(data: bytes) -> PEFile:
     if opt + opt_size > len(data) or opt_size < 2:
         raise PEError("truncated optional header")
     magic = _u16(data, opt)
+    # Fields read unconditionally below (entry point, image base) live
+    # in the first 32 bytes of either optional-header flavour; a
+    # shorter declared header is truncated, not a licence to read
+    # whatever bytes happen to follow it.
+    if opt_size < 32:
+        raise PEError("truncated optional header")
     if magic == 0x20B:  # PE32+
         is_64bit = True
         image_base = struct.unpack_from("<Q", data, opt + 24)[0]
